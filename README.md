@@ -1,44 +1,89 @@
-# Custom-Rife-4.26
-Rife 4.26
-# NeoRTX RIFE v4.26 — Cadence-Aware 48fps Anime Pipeline (75W 6GB GPU Edition)
+# NeoRTX / VapourSynth RIFE 4.26 — Zero-GIL Anime 2x (`24 → 48 fps`)
 
-A real-time VapourSynth (`vs-mlrt` TensorRT + `akarin`) 2x frame interpolation script engineered specifically to run **23.976 fps -> 47.952 fps** anime with **0 dropped frames** on a **75W 6GB RTX 3060 Laptop**—even alongside heavy `mpv` Anime4K shaders (`Restore_CNN_L`, `Clamp_Highlights`, `CAS`).
+Real-time, zero-GIL VapourSynth `2x` anime frame interpolation for **mpv** (`vo=gpu-next`) using **vsmlrt TensorRT (`RIFEMerge`, RIFE v4.26)** and **Akarin** expressions.
 
-Instead of blindly interpolating every frame at `t=0.5`, this script detects anime's underlying drawing cadence (**1s, 2s, 3s, 4s holds, camera pans, orbital rotations, and dramatic Tsuke-pans**) and routes each frame through a closed-form MP/s budget governor.
+Tuned for **0-drop playback on 6 GB laptop GPUs** (tested on **RTX 3060 Laptop 75W** + **i7-11800H**, alongside `Anime4K`).
 
 ---
 
-## Key Features
+## Architecture Overview
 
-* **Dual-Lane TensorRT Architecture:**
-  * **Main Lane (`1080p`):** Handles true `1s` high-motion sakuga at full resolution (`1920x1080`).
-  * **Static / Pan Lane (`832p` -> `1080p`):** Reconstructs multi-frame fractional timesteps (`1/4, 2/4, 3/4` on `2s`; `1/6..5/6` on `3s`/`4s`) at `1472x832` with min/max-clamped luma edge recovery (`StaticEdgeSharpen = 0.10`) so lineart matches native `1080p` frames without double sharpening.
-* **4D-Cinema Tsuke-Pan Parallax (`TsukeParallax = True`):** Detects dramatic whip-and-ease camera pans and preserves sawtooth anchor parallax instead of flattening them into linear scrolls.
-* **Bridge4s Hold Promotion:** Promotes eligible 4-frame holds to smooth early interpolation (`F(5)`) instead of leaving a 4-slot freeze.
-* **6GB VRAM & WDDM Stability Tuning:** Serialized single CUDA streams (`MainNumStreams = 1`, `StaticNumStreams = 1`), CUDA Graphs enabled, and `256 MB` TensorRT workspace prevent Optimus/WDDM stalls on 6GB mobile cards.
-* **Scene-Cut & Inertia Protection:** Combines `misc.SCDetect` with multi-frame motion inertia (`PrevMot` / `NextMot`) and orbit-cut ceilings so rapid cuts never morph.
-* **Fuzz-Tested RPN State Machine:** All 71 `akarin` RPN expressions verified stack-balanced with zero schedule overlaps across 140 synthetic clean/noisy cadence streams.
+Every decision runs fully inside VapourSynth's C++ graph (`akarin.PropExpr`, `akarin.Expr`, `akarin.Select`, `std.PlaneStats`)—**no Python `FrameEval` callbacks during playback**.
+
+### Dual-Lane Inference
+1. **Main Lane (`1080p`, `t = 0.5`) — `RIFEMerge(426)`** *(fallback: `RIFE(multi=2)`)*
+   - Handles full-rate `1s` animation (`frame n → n+1`) on an aspect-fitted `mod64` RGBH canvas with Spline36 resizing.
+2. **Static / Cadence Lane (`832p`, variable `t`) — `RIFEMerge(426)`**
+   - Handles anime `2s` (`2`-holds), `3s` (`3`-holds), `4s`-bridged holds, orbit steps, mixed-cadence **Tsuke pans**, and `PanRouteTo832p` pan holds.
+   - Uses Catmull-Rom down/up-scaling plus mild edge luma recovery (`StaticEdgeSharpen = 0.10`).
 
 ---
 
-## Tested Hardware & Sweet Spot
+## Cadence Schedules & Split Knobs
 
-* **Tested GPU:** NVIDIA RTX 3060 Laptop GPU (6GB VRAM, 75W TGP, Windows 11, D3D11 `gpu-next`)
-* **Optimal Input:** `1920x1080` (16:9) anime at `23.976 fps` (`24000/1001`) -> `47.952 fps`
-* **Letterboxed Movies (`1920x800`) / High-FPS (`29.97 fps`):** Because `832` only caps heights above `832px`, `1920x800` cinema rips bypass downscaling and run at `57.5 MP/s`. For `1920x800` or `29.97 fps` sources, set `StaticRifeMaxH = 704` (or `0` for auto-budget).
+Cadence behavior is controlled explicitly with zero hidden profile coupling:
+
+| Knob | Options | Default | Schedule / Behavior |
+| :--- | :--- | :--- | :--- |
+| `Static2s` | `"full" \| "balanced" \| "half" \| "off"` | `"full"` | `full` = 3 merges/draw (`0.25, 0.5, 0.75`) |
+| `Static3s` | `"F5" \| "R4" \| "H2" \| "off"` | `"F5"` | `F5` = 5 merges/draw (`1/6, 2/6, 0.5, 4/6, 5/6`); `R4` = 4 steady (`0.2, 0.4, 0.6, 0.8`) |
+| `TsukeMode` | `"S4" \| "F5"` | `"S4"` | `S4` = 4 merges/draw (`[0, 0.5(+1), 0, 0.25(+2), 0.5(+1), 0.75(+1)]`) |
+
+- **`TsukeParallax = True`**: keeps `clipa = s0_2x` on Tsuke-pan runs to preserve sawtooth whip-and-ease timing (`False` = linear scroll).
+- **Priority-Encoded Masks**: `RifeMergeMaskIdx` uses strict `? :` priority (`R3_2 > R3_0 > R2_1 > R2_0`) so overlapping predicates never collide.
+
+---
+
+## GPU Budget Governor (6 GB VRAM / 0-Drop Tuning)
+
+With `StaticRifeMaxH = 832` (`1472×832`, `1.225 MP` padded):
+- `F(5)` = `48.9 MP/s`
+- `F(3)` = `44.0 MP/s`
+- `R(4)` / `S(4)` = `39.2 MP/s`
+
+Setting **`GpuBudgetMPs = 48.0`** (`BudgetHeadroom = 0.98` → **`47.0 MP/s` ceiling**) activates `Budget3sGuard`:
+- **Tsuke pans** → `S(4)` (`39.2 MP/s`)
+- **Localized `3s` motion** → `R(4)` (`39.2 MP/s`)
+- **Plain `Pan3`** → `1/duty` `F(5)` + `R(4)` (`44.0 MP/s` at `1/2` duty)
+- **`2s` holds** → full `F(3)` (`44.0 MP/s`)
+
+Both duty cycles are **phase-aligned** rather than raw frame-modulo:
+- `3s` keep-`F` triggers only on `R3_0` (`floor(N/3) % duty == 0`), inherited by `R3_1` / `R3_2`.
+- `2s` hit (`Budget2sGuard`) triggers on `z.R2_0 * (floor(N/2) % duty == 0)`, inherited by `R2_1`.
+
+---
+
+## Artifact & Lineart Protection
+
+- **Per-Lane Retargeted `StaticLock` (`StaticLockMode = "both"`, `StaticLockChroma = True`)**
+  - Protects stationary ink (`|y_a - y_b| <= 3.5` and 3×3 edge contrast `> 12.0`, auto-scaled for 8-bit/10-bit) and locks `U/V` chroma under the same mask.
+  - Applied **per-lane before the mux**: the main lane checks `(n, n+1)` against `src_2x`, while the static lane checks the exact retargeted `(RifeMergeAOft, RifeMergeBOft)` pair against the `AOft` anchor **before** building shifted `merge_prev`/`merge_next` clips—so held cels never freeze moving inbetweens.
+- **Fused `LimbRestrain = 0.50`**
+  - Smoothsteps `t` on fast localized limb motion via an `1/8`-resolution luma proxy (`RestrainD0 = 16`, `RestrainD1 = 64`), automatically bypassed on pans (`RestrainPanCoverage = 0.25`), `TsukeHold`, `Run3S`, and `Run2S`.
+- **Scene Cut & Anti-PingPong Guards**
+  - Dual cut protection (`misc.SCDetect(threshold=0.14)` + directional pan-inertia guard) and `AntiPingPong1s` (`SkipStaticRife = True`).
 
 ---
 
 ## Requirements
 
-1. **VapourSynth** (R65+ recommended)
-2. **Plugins:**
-   * [`vs-mlrt`](https://github.com) (TensorRT backend + RIFE `v4.26` model)
-   * [`akarin`](https://github.com) (`Expr`, `PropExpr`, `Select`)
-   * `misc.SCDetect` (optional, recommended for structural cut detection)
-3. **Player:** `mpv` with VapourSynth support enabled
+- **mpv** (`vo=gpu-next`, VapourSynth filter enabled, e.g. `hwdec=no` or copy-back `hwdec`)
+- **VapourSynth** with plugins:
+  - `vsmlrt` + **TensorRT (`core.trt` or `core.trt_rtx`)**
+  - `akarin` (`core.akarin`)
+  - `misc` (`core.misc.SCDetect`, optional but recommended)
+- **RIFE v4.26** ONNX/model files installed in your `vsmlrt` models folder (`ModelID = 426`)
 
 ---
+
+## Quick Setup
+
+1. Save the `.vpy` script into your portable `mpv` VapourSynth script folder (e.g. `portable_config/vs/`).
+2. Add the script to `mpv.conf` (or bind it via a key/profile in `input.conf`):
+   ```ini
+   vo=gpu-next
+   hwdec=no
+   vf=vapoursynth="~~/vs/NeoRTX-rife_v4.26-x2-rife_v2.vpy":buffered-frames=4:concurrent-frames=4
 
 ## Quick Setup (`mpv.conf`)
 
